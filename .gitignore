@@ -21,3 +21,6 @@ Thumbs.db
 # Coverage & test artifacts
 coverage/
 .vitest/
+
+# Local evaluation output
+eval-output.md
