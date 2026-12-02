@@ -161,7 +161,7 @@ function mapUpstreamStatusToError(status: number, retryAfterHeader: string | nul
     });
   }
 
-  if (status === 401 || status === 403) {
+  if (status === 401 || status === 402 || status === 403) {
     return new AIProviderError({
       status: 503,
       code: 'UPSTREAM_AUTH_ERROR',
@@ -230,13 +230,29 @@ export function isReasoningOpenAIModel(model: string): boolean {
   return /\bgpt-oss\b/i.test(model) || /^o[134](?:-|$)/i.test(model.trim());
 }
 
+export function isNvidiaThinkingToggleModel(baseUrl: string, model: string): boolean {
+  return (
+    baseUrl.toLowerCase().includes('integrate.api.nvidia.com') &&
+    /^nvidia\/nemotron-3/i.test(model.trim())
+  );
+}
+
 export function formatProviderLabel(
   provider: AppConfig['aiProvider'] | string,
   model: string,
   baseUrl = '',
 ): string {
-  if (provider === 'openai-compatible' && baseUrl.toLowerCase().includes('api.groq.com')) {
-    return `groq:${model}`;
+  if (provider === 'openai-compatible') {
+    const normalizedUrl = baseUrl.toLowerCase();
+    if (normalizedUrl.includes('api.groq.com')) {
+      return `groq:${model}`;
+    }
+    if (normalizedUrl.includes('api.mistral.ai')) {
+      return `mistral:${model}`;
+    }
+    if (normalizedUrl.includes('integrate.api.nvidia.com')) {
+      return `nvidia:${model}`;
+    }
   }
   return `${provider}:${model}`;
 }
@@ -295,6 +311,10 @@ export class OpenAICompatibleProvider implements AIProviderAdapter {
       requestBody.reasoning_effort = 'low';
     } else {
       requestBody.max_tokens = params.maxOutputTokens;
+    }
+
+    if (isNvidiaThinkingToggleModel(this.options.baseUrl, this.options.model)) {
+      requestBody.chat_template_kwargs = { enable_thinking: false };
     }
 
     const startedAt = Date.now();
@@ -633,39 +653,41 @@ async function primeStreamWithCleanup(
   }
 }
 
-function combineDualFailureError(
-  primaryErr: unknown,
-  fallbackErr: unknown,
-  options?: { allowAuthFallback?: boolean; authTargetLabel?: string },
-): AIProviderError {
-  const primaryApiErr = primaryErr instanceof AIProviderError ? primaryErr : null;
-  const fallbackApiErr = fallbackErr instanceof AIProviderError ? fallbackErr : null;
-  const allowAuthFallback = Boolean(options?.allowAuthFallback);
-  const authTargetLabel = options?.authTargetLabel ?? 'Google AI Studio';
+interface FailoverStep {
+  label: string;
+  authTargetLabel?: string;
+  authGroup?: string;
+  primingTimeoutMs?: number;
+  allowAuthFallback?: boolean;
+  open: (params: StreamChatParams) => Promise<AsyncIterable<string>>;
+}
 
-  if (
-    primaryApiErr?.code === 'UPSTREAM_RATE_LIMIT' &&
-    fallbackApiErr?.code === 'UPSTREAM_RATE_LIMIT'
-  ) {
+function combineChainErrors(
+  errors: unknown[],
+  authTargetLabel = 'Google AI Studio',
+): AIProviderError {
+  const apiErrors = errors.map((err) => (err instanceof AIProviderError ? err : null));
+  const isMultiEmergency = errors.length >= 3;
+
+  if (apiErrors.length > 0 && apiErrors.every((err) => err?.code === 'UPSTREAM_RATE_LIMIT')) {
+    const retryAfterSeconds =
+      [...apiErrors]
+        .reverse()
+        .find((err) => err?.retryAfterSeconds !== undefined)?.retryAfterSeconds ?? 15;
     return new AIProviderError({
       status: 429,
       code: 'UPSTREAM_RATE_LIMIT',
-      retryAfterSeconds:
-        fallbackApiErr.retryAfterSeconds ?? primaryApiErr.retryAfterSeconds ?? 15,
-      message:
-        'Tanto el delegado titular como el suplente entraron en cuarto intermedio por exceso de consultas gratuitas. Probá de nuevo en unos segundos.',
+      retryAfterSeconds,
+      message: isMultiEmergency
+        ? 'Tanto el delegado titular, como el suplente y el de emergencia entraron en cuarto intermedio por exceso de consultas gratuitas. Probá de nuevo en unos segundos.'
+        : 'Tanto el delegado titular como el suplente entraron en cuarto intermedio por exceso de consultas gratuitas. Probá de nuevo en unos segundos.',
     });
   }
 
-  const fallbackAuthFailed =
-    fallbackApiErr?.code === 'UPSTREAM_AUTH_ERROR' ||
-    (allowAuthFallback && fallbackApiErr?.code === 'MISSING_API_KEY');
-  const sharedAuthFailed =
-    !allowAuthFallback &&
-    (primaryApiErr?.code === 'UPSTREAM_AUTH_ERROR' ||
-      primaryApiErr?.code === 'MISSING_API_KEY');
-
-  if (fallbackAuthFailed || sharedAuthFailed) {
+  const lastErr = apiErrors[apiErrors.length - 1];
+  const lastIsAuth =
+    lastErr?.code === 'UPSTREAM_AUTH_ERROR' || lastErr?.code === 'MISSING_API_KEY';
+  if (lastIsAuth) {
     return new AIProviderError({
       status: 503,
       code: 'UPSTREAM_AUTH_ERROR',
@@ -673,78 +695,99 @@ function combineDualFailureError(
     });
   }
 
-  if (
-    primaryApiErr?.code === 'UPSTREAM_TIMEOUT' &&
-    fallbackApiErr?.code === 'UPSTREAM_TIMEOUT'
-  ) {
+  if (apiErrors.length > 0 && apiErrors.every((err) => err?.code === 'UPSTREAM_TIMEOUT')) {
     return new AIProviderError({
       status: 504,
       code: 'UPSTREAM_TIMEOUT',
-      message:
-        'Ni el delegado titular ni el suplente consiguieron quórum a tiempo. Probá mandando una consulta más corta.',
+      message: isMultiEmergency
+        ? 'Ni el delegado titular, ni el suplente, ni el de emergencia consiguieron quórum a tiempo. Probá mandando una consulta más corta.'
+        : 'Ni el delegado titular ni el suplente consiguieron quórum a tiempo. Probá mandando una consulta más corta.',
     });
   }
 
   if (
-    primaryApiErr?.code === 'EMPTY_UPSTREAM_RESPONSE' &&
-    fallbackApiErr?.code === 'EMPTY_UPSTREAM_RESPONSE'
+    apiErrors.length > 0 &&
+    apiErrors.every((err) => err?.code === 'EMPTY_UPSTREAM_RESPONSE')
   ) {
     return new AIProviderError({
       status: 502,
       code: 'EMPTY_UPSTREAM_RESPONSE',
-      message:
-        'Ni el delegado titular ni el suplente lograron dictaminar una respuesta. Probá reformular la consulta, compañero.',
+      message: isMultiEmergency
+        ? 'Ni el delegado titular, ni el suplente, ni el de emergencia lograron dictaminar una respuesta. Probá reformular la consulta, compañero.'
+        : 'Ni el delegado titular ni el suplente lograron dictaminar una respuesta. Probá reformular la consulta, compañero.',
+    });
+  }
+
+  if (apiErrors.length > 0 && apiErrors.every((err) => err?.upstreamStatus === 503)) {
+    return new AIProviderError({
+      status: 503,
+      code: 'UPSTREAM_ERROR',
+      upstreamStatus: 503,
+      message: isMultiEmergency
+        ? 'Los servidores gratuitos de IA (titular, suplente y emergencia) están saturados en este momento. Mandá tu consulta de nuevo en unos segundos.'
+        : 'Tanto el delegado titular como el suplente encontraron saturada la mesa central de IA. Mandá tu consulta de nuevo en unos segundos.',
     });
   }
 
   return new AIProviderError({
     status: 502,
     code: 'UPSTREAM_ERROR',
-    message:
-      'Ni el delegado titular ni el suplente lograron conectar con la mesa central de IA. Mandá tu consulta de nuevo en un momento.',
+    message: isMultiEmergency
+      ? 'Ni el delegado titular, ni el suplente, ni el de emergencia lograron conectar con la mesa central de IA. Mandá tu consulta de nuevo en un momento.'
+      : 'Ni el delegado titular ni el suplente lograron conectar con la mesa central de IA. Mandá tu consulta de nuevo en un momento.',
   });
 }
 
-async function runWithFailover(options: {
-  params: StreamChatParams;
-  primaryTimeoutMs?: number;
-  allowAuthFallback?: boolean;
-  authTargetLabel?: string;
-  warningMessage: (reason: string) => string;
-  openPrimary: (params: StreamChatParams) => Promise<AsyncIterable<string>>;
-  openFallback: (params: StreamChatParams) => Promise<AsyncIterable<string>>;
-}): Promise<AsyncIterable<string>> {
-  const { params } = options;
+function isAuthFailure(err: unknown): boolean {
+  return (
+    err instanceof AIProviderError &&
+    (err.code === 'MISSING_API_KEY' || err.code === 'UPSTREAM_AUTH_ERROR')
+  );
+}
+
+function formatFailureReason(err: unknown): string {
+  return err instanceof AIProviderError
+    ? `status=${err.status}, code=${err.code}`
+    : 'unexpected_error';
+}
+
+async function openStepWithPrimingTimeout(
+  step: FailoverStep,
+  stepParams: StreamChatParams,
+  applyPrimingTimeout: boolean,
+): Promise<AsyncIterable<string>> {
   const hasPrimingTimeout = Boolean(
-    options.primaryTimeoutMs && options.primaryTimeoutMs < params.timeoutMs,
+    applyPrimingTimeout &&
+      step.primingTimeoutMs &&
+      step.primingTimeoutMs < stepParams.timeoutMs,
   );
   const primingController = hasPrimingTimeout ? new AbortController() : null;
   let primingTimedOut = false;
   let primingTimer: ReturnType<typeof setTimeout> | undefined;
 
   const onExternalAbort = () => {
-    primingController?.abort(params.signal.reason);
+    primingController?.abort(stepParams.signal.reason);
   };
 
   if (primingController) {
-    if (params.signal.aborted) {
-      primingController.abort(params.signal.reason);
+    if (stepParams.signal.aborted) {
+      primingController.abort(stepParams.signal.reason);
     } else {
-      params.signal.addEventListener('abort', onExternalAbort, { once: true });
+      stepParams.signal.addEventListener('abort', onExternalAbort, { once: true });
       primingTimer = setTimeout(() => {
         primingTimedOut = true;
         primingController.abort(new Error('AI_PRIMARY_TIMEOUT'));
-      }, options.primaryTimeoutMs);
+      }, step.primingTimeoutMs);
       primingTimer.unref?.();
     }
   }
 
-  const primaryParams = primingController
-    ? { ...params, signal: primingController.signal }
-    : params;
+  const effectiveParams = primingController
+    ? { ...stepParams, signal: primingController.signal }
+    : stepParams;
 
   try {
-    const stream = await options.openPrimary(primaryParams);
+    const stream = await step.open(effectiveParams);
     if (primingTimer) clearTimeout(primingTimer);
 
     if (!primingController) {
@@ -758,61 +801,131 @@ async function runWithFailover(options: {
             yield chunk;
           }
         } finally {
-          params.signal.removeEventListener('abort', onExternalAbort);
+          stepParams.signal.removeEventListener('abort', onExternalAbort);
         }
       },
     };
-  } catch (rawPrimaryErr) {
+  } catch (rawErr) {
     if (primingTimer) clearTimeout(primingTimer);
-    params.signal.removeEventListener('abort', onExternalAbort);
+    stepParams.signal.removeEventListener('abort', onExternalAbort);
 
-    const primaryErr =
-      primingTimedOut && !params.signal.aborted
-        ? new AIProviderError({
-            status: 504,
-            code: 'UPSTREAM_TIMEOUT',
-            message:
-              'El delegado tardó demasiado en conseguir quórum. Probá de nuevo.',
-          })
-        : rawPrimaryErr;
-
-    const isNonRetryableAuth =
-      !options.allowAuthFallback &&
-      primaryErr instanceof AIProviderError &&
-      (primaryErr.code === 'MISSING_API_KEY' ||
-        primaryErr.code === 'UPSTREAM_AUTH_ERROR');
-    const isContentBlocked =
-      primaryErr instanceof AIProviderError &&
-      primaryErr.code === 'UPSTREAM_CONTENT_BLOCKED';
-
-    if (params.signal.aborted || isNonRetryableAuth || isContentBlocked) {
-      throw primaryErr;
-    }
-
-    const reason =
-      primaryErr instanceof AIProviderError
-        ? `status=${primaryErr.status}, code=${primaryErr.code}`
-        : 'unexpected_error';
-    logWarn(options.warningMessage(reason), params.requestId);
-
-    try {
-      return await options.openFallback(params);
-    } catch (fallbackErr) {
-      if (params.signal.aborted) {
-        throw fallbackErr;
-      }
-      if (
-        fallbackErr instanceof AIProviderError &&
-        fallbackErr.code === 'UPSTREAM_CONTENT_BLOCKED'
-      ) {
-        throw fallbackErr;
-      }
-      throw combineDualFailureError(primaryErr, fallbackErr, {
-        allowAuthFallback: options.allowAuthFallback,
-        authTargetLabel: options.authTargetLabel,
+    if (primingTimedOut && !stepParams.signal.aborted) {
+      throw new AIProviderError({
+        status: 504,
+        code: 'UPSTREAM_TIMEOUT',
+        message: 'El delegado tardó demasiado en conseguir quórum. Probá de nuevo.',
       });
     }
+    throw rawErr;
   }
+}
+
+async function runFailoverChain(options: {
+  params: StreamChatParams;
+  steps: FailoverStep[];
+  defaultAuthTargetLabel?: string;
+}): Promise<AsyncIterable<string>> {
+  const { params, steps } = options;
+  if (steps.length === 0) {
+    throw new AIProviderError({
+      status: 503,
+      code: 'MISSING_API_KEY',
+      message: 'No hay proveedores de IA configurados en el servidor.',
+    });
+  }
+
+  const deadlineMs = Date.now() + params.timeoutMs;
+  const attemptedErrors: unknown[] = [];
+  let lastAttemptedStep: FailoverStep | null = null;
+  let lastAuthTargetLabel = options.defaultAuthTargetLabel ?? 'Google AI Studio';
+
+  let index = 0;
+  while (index < steps.length) {
+    const step = steps[index];
+    const remainingMs = deadlineMs - Date.now();
+    if (index > 0 && remainingMs <= 0) {
+      attemptedErrors.push(
+        new AIProviderError({
+          status: 504,
+          code: 'UPSTREAM_TIMEOUT',
+          message: 'El delegado tardó demasiado en conseguir quórum. Probá de nuevo.',
+        }),
+      );
+      break;
+    }
+
+    const stepTimeoutMs =
+      index === 0 ? params.timeoutMs : Math.min(params.timeoutMs, Math.max(1, remainingMs));
+    const fallbackFrom = lastAttemptedStep?.label;
+    const stepParams: StreamChatParams = {
+      ...params,
+      timeoutMs: stepTimeoutMs,
+      onResolved: (info) =>
+        params.onResolved?.(
+          index === 0
+            ? info
+            : {
+                providerLabel: info.providerLabel,
+                viaFallback: true,
+                fallbackFrom:
+                  info.viaFallback && info.fallbackFrom ? info.fallbackFrom : fallbackFrom,
+              },
+        ),
+    };
+
+    const isLastStep = index === steps.length - 1;
+    try {
+      return await openStepWithPrimingTimeout(step, stepParams, !isLastStep);
+    } catch (err) {
+      if (
+        params.signal.aborted ||
+        (err instanceof AIProviderError && err.code === 'UPSTREAM_CONTENT_BLOCKED')
+      ) {
+        throw err;
+      }
+
+      attemptedErrors.push(err);
+      lastAttemptedStep = step;
+      if (step.authTargetLabel) {
+        lastAuthTargetLabel = step.authTargetLabel;
+      }
+
+      if (isAuthFailure(err)) {
+        const nextAuthIndex = steps.findIndex(
+          (candidate, candidateIdx) =>
+            candidateIdx > index &&
+            Boolean(candidate.allowAuthFallback) &&
+            (!step.authGroup || candidate.authGroup !== step.authGroup),
+        );
+        if (nextAuthIndex === -1) {
+          if (attemptedErrors.length === 1) {
+            throw err;
+          }
+          break;
+        }
+        const nextStep = steps[nextAuthIndex];
+        logWarn(
+          `failover from=${step.label} to=${nextStep.label} reason=(${formatFailureReason(err)})`,
+          params.requestId,
+        );
+        index = nextAuthIndex;
+        continue;
+      }
+
+      if (isLastStep) {
+        break;
+      }
+
+      const nextStep = steps[index + 1];
+      logWarn(
+        `failover from=${step.label} to=${nextStep.label} reason=(${formatFailureReason(err)})`,
+        params.requestId,
+      );
+      index += 1;
+    }
+  }
+
+  throw combineChainErrors(attemptedErrors, lastAuthTargetLabel);
 }
 
 export const DEFAULT_GEMINI_PRIMARY_503_RETRY_DELAYS_MS = [600] as const;
@@ -1144,84 +1257,118 @@ export class GeminiProvider implements AIProviderAdapter {
       return stream;
     }
 
-    return runWithFailover({
+    const steps: FailoverStep[] = [
+      {
+        label: `gemini:${primaryModel}`,
+        authTargetLabel: 'Google AI Studio',
+        authGroup: `gemini:${this.options.apiKey}`,
+        primingTimeoutMs: this.options.primaryTimeoutMs,
+        open: async (p) => {
+          const stream = await this.openModelWith503Retry(
+            primaryModel,
+            p,
+            'primary',
+          );
+          p.onResolved?.({
+            providerLabel: `gemini:${primaryModel}`,
+            viaFallback: false,
+          });
+          return stream;
+        },
+      },
+      {
+        label: `gemini:${fallbackModel}`,
+        authTargetLabel: 'Google AI Studio',
+        authGroup: `gemini:${this.options.apiKey}`,
+        open: async (p) => {
+          const stream = await this.openModelWith503Retry(
+            fallbackModel,
+            p,
+            'fallback',
+          );
+          p.onResolved?.({
+            providerLabel: `gemini:${fallbackModel}`,
+            viaFallback: true,
+            fallbackFrom: `gemini:${primaryModel}`,
+          });
+          return stream;
+        },
+      },
+    ];
+
+    return runFailoverChain({
       params,
-      primaryTimeoutMs: this.options.primaryTimeoutMs,
-      allowAuthFallback: false,
-      authTargetLabel: 'Google AI Studio',
-      warningMessage: (reason) =>
-        `failover from=gemini:${primaryModel} to=gemini:${fallbackModel} reason=(${reason})`,
-      openPrimary: async (p) => {
-        const stream = await this.openModelWith503Retry(
-          primaryModel,
-          p,
-          'primary',
-        );
-        p.onResolved?.({
-          providerLabel: `gemini:${primaryModel}`,
-          viaFallback: false,
-        });
-        return stream;
-      },
-      openFallback: async (p) => {
-        const stream = await this.openModelWith503Retry(
-          fallbackModel,
-          p,
-          'fallback',
-        );
-        p.onResolved?.({
-          providerLabel: `gemini:${fallbackModel}`,
-          viaFallback: true,
-          fallbackFrom: `gemini:${primaryModel}`,
-        });
-        return stream;
-      },
+      steps,
+      defaultAuthTargetLabel: 'Google AI Studio',
     });
   }
 }
 
-export class FallbackAIProvider implements AIProviderAdapter {
-  public readonly name: string;
+export interface FailoverStepConfig {
+  adapter: AIProviderAdapter;
+  label?: string;
+  authTargetLabel?: string;
+  authGroup?: string;
+  primingTimeoutMs?: number;
+  allowAuthFallback?: boolean;
+}
 
-  constructor(
-    private readonly options: {
+export type FallbackAIProviderOptions =
+  | {
+      steps: FailoverStepConfig[];
+      defaultAuthTargetLabel?: string;
+    }
+  | {
       primary: AIProviderAdapter;
       fallback: AIProviderAdapter;
       primaryLabel?: string;
       fallbackLabel?: string;
       primaryTimeoutMs?: number;
       allowAuthFallback?: boolean;
-    },
-  ) {
-    this.name = `${options.primary.name}->${options.fallback.name}`;
+    };
+
+export class FallbackAIProvider implements AIProviderAdapter {
+  public readonly name: string;
+  private readonly steps: FailoverStepConfig[];
+  private readonly defaultAuthTargetLabel: string;
+
+  constructor(options: FallbackAIProviderOptions) {
+    if ('steps' in options) {
+      this.steps = options.steps;
+      this.defaultAuthTargetLabel =
+        options.defaultAuthTargetLabel ?? 'su proveedor de IA';
+    } else {
+      this.steps = [
+        {
+          adapter: options.primary,
+          label: options.primaryLabel ?? options.primary.name,
+          primingTimeoutMs: options.primaryTimeoutMs,
+        },
+        {
+          adapter: options.fallback,
+          label: options.fallbackLabel ?? options.fallback.name,
+          allowAuthFallback: options.allowAuthFallback,
+        },
+      ];
+      this.defaultAuthTargetLabel = 'del proveedor de IA';
+    }
+    this.name = this.steps.map((step) => step.adapter.name).join('->');
   }
 
   async openStream(params: StreamChatParams): Promise<AsyncIterable<string>> {
-    const primaryLabel = this.options.primaryLabel ?? this.options.primary.name;
-    const fallbackLabel = this.options.fallbackLabel ?? this.options.fallback.name;
+    const chainSteps: FailoverStep[] = this.steps.map((step) => ({
+      label: step.label ?? step.adapter.name,
+      authTargetLabel: step.authTargetLabel ?? this.defaultAuthTargetLabel,
+      authGroup: step.authGroup,
+      primingTimeoutMs: step.primingTimeoutMs,
+      allowAuthFallback: step.allowAuthFallback,
+      open: (stepParams) => step.adapter.openStream(stepParams),
+    }));
 
-    return runWithFailover({
+    return runFailoverChain({
       params,
-      primaryTimeoutMs: this.options.primaryTimeoutMs,
-      allowAuthFallback: this.options.allowAuthFallback,
-      authTargetLabel: 'del proveedor de IA',
-      warningMessage: (reason) =>
-        `failover from=${primaryLabel} to=${fallbackLabel} reason=(${reason})`,
-      openPrimary: (p) =>
-        this.options.primary.openStream({
-          ...p,
-          onResolved: (info) => params.onResolved?.(info),
-        }),
-      openFallback: (p) =>
-        this.options.fallback.openStream({
-          ...p,
-          onResolved: (info) =>
-            params.onResolved?.({
-              providerLabel: info.providerLabel,
-              viaFallback: true,
-              fallbackFrom: primaryLabel,
-            }),
-        }),
+      steps: chainSteps,
+      defaultAuthTargetLabel: this.defaultAuthTargetLabel,
     });
   }
 }
@@ -1281,6 +1428,7 @@ function createSingleProvider(
     model: string;
     fallbackModel?: string;
     primaryTimeoutMs?: number;
+    retry503DelaysMs?: number[];
     fetchImpl?: typeof fetch;
   },
 ): AIProviderAdapter {
@@ -1293,6 +1441,7 @@ function createSingleProvider(
       model: options.model,
       fallbackModel: options.fallbackModel,
       primaryTimeoutMs: options.primaryTimeoutMs,
+      retry503DelaysMs: options.retry503DelaysMs,
       fetchImpl: options.fetchImpl,
     });
   }
@@ -1304,63 +1453,205 @@ function createSingleProvider(
   });
 }
 
+function resolveAuthTargetLabel(
+  provider: AppConfig['aiProvider'],
+  baseUrl = '',
+): string {
+  if (provider === 'gemini') return 'Google AI Studio';
+  if (provider === 'openai-compatible') {
+    const normalizedUrl = baseUrl.toLowerCase();
+    if (normalizedUrl.includes('api.groq.com')) return 'Groq';
+    if (normalizedUrl.includes('api.mistral.ai')) return 'Mistral';
+    if (normalizedUrl.includes('integrate.api.nvidia.com')) return 'NVIDIA NIM';
+  }
+  return 'su proveedor de IA';
+}
+
+interface ProviderTargetSpec {
+  provider: AppConfig['aiProvider'];
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+}
+
+function isSameProviderTarget(a: ProviderTargetSpec, b: ProviderTargetSpec): boolean {
+  const modelA = a.provider === 'gemini' ? normalizeGeminiModelName(a.model) : a.model;
+  const modelB = b.provider === 'gemini' ? normalizeGeminiModelName(b.model) : b.model;
+  return (
+    a.provider === b.provider &&
+    modelA === modelB &&
+    a.apiKey === b.apiKey &&
+    (a.provider !== 'openai-compatible' || a.baseUrl === b.baseUrl)
+  );
+}
+
+function makeAuthGroup(target: ProviderTargetSpec): string {
+  if (target.provider === 'openai-compatible') {
+    return `${target.provider}:${target.baseUrl}:${target.apiKey}`;
+  }
+  return `${target.provider}:${target.apiKey}`;
+}
+
 export function createAIProvider(
   config: AppConfig,
   fetchImpl?: typeof fetch,
 ): AIProviderAdapter {
   const hasCrossProviderFallback = Boolean(config.aiFallbackProvider);
+  const hasUsableEmergency =
+    Boolean(config.aiEmergencyProvider) &&
+    (config.aiEmergencyProvider === 'mock' ||
+      config.aiEmergencyApiKey.length > 0 ||
+      (config.aiEmergencyProvider === config.aiProvider &&
+        config.aiApiKey.length > 0));
 
-  const primary = createSingleProvider(config.aiProvider, {
-    apiKey: config.aiApiKey,
-    baseUrl: config.aiBaseUrl,
-    model: config.aiModel,
-    fallbackModel: hasCrossProviderFallback ? undefined : config.aiFallbackModel,
-    primaryTimeoutMs: hasCrossProviderFallback ? undefined : config.aiPrimaryTimeoutMs,
-    fetchImpl,
-  });
-
-  if (!config.aiFallbackProvider) {
-    return primary;
+  if (!hasCrossProviderFallback && !hasUsableEmergency) {
+    return createSingleProvider(config.aiProvider, {
+      apiKey: config.aiApiKey,
+      baseUrl: config.aiBaseUrl,
+      model: config.aiModel,
+      fallbackModel: config.aiFallbackModel,
+      primaryTimeoutMs: config.aiPrimaryTimeoutMs,
+      fetchImpl,
+    });
   }
 
-  const fallbackModel = config.aiFallbackModel || config.aiModel;
-  const fallbackApiKey =
-    config.aiFallbackApiKey ||
-    (config.aiFallbackProvider === config.aiProvider ? config.aiApiKey : '');
-  const fallback = createSingleProvider(config.aiFallbackProvider, {
-    apiKey: fallbackApiKey,
-    baseUrl: config.aiFallbackBaseUrl,
-    model: fallbackModel,
-    fetchImpl,
-  });
+  const targets: ProviderTargetSpec[] = [];
+  const steps: FailoverStepConfig[] = [];
 
-  const isSameTarget =
-    config.aiFallbackProvider === config.aiProvider &&
-    fallbackModel === config.aiModel &&
-    fallbackApiKey === config.aiApiKey &&
-    (config.aiFallbackProvider !== 'openai-compatible' ||
-      config.aiFallbackBaseUrl === config.aiBaseUrl);
+  const appendStep = (
+    target: ProviderTargetSpec,
+    options?: {
+      fallbackModel?: string;
+      primaryTimeoutMs?: number;
+      primingTimeoutMs?: number;
+      retry503DelaysMs?: number[];
+      allowAuthFallback?: boolean;
+    },
+  ) => {
+    if (targets.some((existing) => isSameProviderTarget(existing, target))) {
+      return;
+    }
+    targets.push(target);
+    steps.push({
+      adapter: createSingleProvider(target.provider, {
+        apiKey: target.apiKey,
+        baseUrl: target.baseUrl,
+        model: target.model,
+        fallbackModel: options?.fallbackModel,
+        primaryTimeoutMs: options?.primaryTimeoutMs,
+        retry503DelaysMs: options?.retry503DelaysMs,
+        fetchImpl,
+      }),
+      label: formatProviderLabel(target.provider, target.model, target.baseUrl),
+      authTargetLabel: resolveAuthTargetLabel(target.provider, target.baseUrl),
+      authGroup: makeAuthGroup(target),
+      primingTimeoutMs: options?.primingTimeoutMs,
+      allowAuthFallback: options?.allowAuthFallback,
+    });
+  };
 
-  if (isSameTarget) {
-    return primary;
+  const splitGeminiIntoChain =
+    config.aiProvider === 'gemini' &&
+    !hasCrossProviderFallback &&
+    Boolean(config.aiFallbackModel) &&
+    normalizeGeminiModelName(config.aiFallbackModel) !==
+      normalizeGeminiModelName(config.aiModel) &&
+    hasUsableEmergency;
+
+  if (splitGeminiIntoChain) {
+    appendStep(
+      {
+        provider: 'gemini',
+        apiKey: config.aiApiKey,
+        baseUrl: config.aiBaseUrl,
+        model: normalizeGeminiModelName(config.aiModel),
+      },
+      {
+        primingTimeoutMs: config.aiPrimaryTimeoutMs,
+        retry503DelaysMs: [...DEFAULT_GEMINI_PRIMARY_503_RETRY_DELAYS_MS],
+      },
+    );
+    appendStep(
+      {
+        provider: 'gemini',
+        apiKey: config.aiApiKey,
+        baseUrl: config.aiBaseUrl,
+        model: normalizeGeminiModelName(config.aiFallbackModel),
+      },
+      {
+        primingTimeoutMs: config.aiPrimaryTimeoutMs,
+        retry503DelaysMs: [...DEFAULT_GEMINI_PRIMARY_503_RETRY_DELAYS_MS],
+      },
+    );
+  } else {
+    appendStep(
+      {
+        provider: config.aiProvider,
+        apiKey: config.aiApiKey,
+        baseUrl: config.aiBaseUrl,
+        model: config.aiModel,
+      },
+      {
+        fallbackModel: hasCrossProviderFallback ? undefined : config.aiFallbackModel,
+        primaryTimeoutMs: hasCrossProviderFallback ? undefined : config.aiPrimaryTimeoutMs,
+        primingTimeoutMs: config.aiPrimaryTimeoutMs,
+      },
+    );
+  }
+
+  if (config.aiFallbackProvider) {
+    const fallbackModel = config.aiFallbackModel || config.aiModel;
+    const fallbackApiKey =
+      config.aiFallbackApiKey ||
+      (config.aiFallbackProvider === config.aiProvider ? config.aiApiKey : '');
+    appendStep(
+      {
+        provider: config.aiFallbackProvider,
+        apiKey: fallbackApiKey,
+        baseUrl: config.aiFallbackBaseUrl,
+        model: fallbackModel,
+      },
+      {
+        primingTimeoutMs: hasUsableEmergency ? config.aiPrimaryTimeoutMs : undefined,
+        allowAuthFallback:
+          config.aiFallbackProvider === 'mock' ||
+          Boolean(
+            config.aiFallbackApiKey && config.aiFallbackApiKey !== config.aiApiKey,
+          ),
+      },
+    );
+  }
+
+  if (hasUsableEmergency && config.aiEmergencyProvider) {
+    const emergencyModel =
+      config.aiEmergencyModel ||
+      (config.aiEmergencyProvider === 'gemini'
+        ? 'gemini-3.5-flash-lite'
+        : 'openai/gpt-oss-120b');
+    const emergencyApiKey =
+      config.aiEmergencyApiKey ||
+      (config.aiEmergencyProvider === config.aiProvider ? config.aiApiKey : '');
+    appendStep(
+      {
+        provider: config.aiEmergencyProvider,
+        apiKey: emergencyApiKey,
+        baseUrl: config.aiEmergencyBaseUrl,
+        model: emergencyModel,
+      },
+      {
+        allowAuthFallback:
+          config.aiEmergencyProvider === 'mock' ||
+          Boolean(emergencyApiKey && emergencyApiKey !== config.aiApiKey),
+      },
+    );
+  }
+
+  if (steps.length === 1) {
+    return steps[0].adapter;
   }
 
   return new FallbackAIProvider({
-    primary,
-    fallback,
-    primaryLabel: formatProviderLabel(
-      config.aiProvider,
-      config.aiModel,
-      config.aiBaseUrl,
-    ),
-    fallbackLabel: formatProviderLabel(
-      config.aiFallbackProvider,
-      fallbackModel,
-      config.aiFallbackBaseUrl,
-    ),
-    primaryTimeoutMs: config.aiPrimaryTimeoutMs,
-    allowAuthFallback:
-      config.aiFallbackProvider === 'mock' ||
-      Boolean(config.aiFallbackApiKey && config.aiFallbackApiKey !== config.aiApiKey),
+    steps,
+    defaultAuthTargetLabel: resolveAuthTargetLabel(config.aiProvider, config.aiBaseUrl),
   });
 }

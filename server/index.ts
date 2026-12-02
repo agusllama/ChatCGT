@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { createApp } from './app.js';
 import { loadConfig } from './config/env.js';
+import { formatProviderLabel } from './services/aiProvider.js';
 import { logError, logInfo } from './utils/logger.js';
 
 const config = loadConfig();
@@ -12,6 +13,11 @@ const server = app.listen(config.port, '0.0.0.0', () => {
     config.aiFallbackProvider === 'mock' ||
     Boolean(config.aiFallbackApiKey) ||
     config.aiFallbackProvider === config.aiProvider;
+  const hasEmergencyProvider = Boolean(config.aiEmergencyProvider);
+  const emergencyReady =
+    config.aiEmergencyProvider === 'mock' ||
+    Boolean(config.aiEmergencyApiKey) ||
+    config.aiEmergencyProvider === config.aiProvider;
 
   const keyStatus =
     config.aiProvider === 'mock'
@@ -36,8 +42,16 @@ const server = app.listen(config.port, '0.0.0.0', () => {
       ? `${config.aiModel}, fallback=${config.aiFallbackModel}`
       : config.aiModel;
 
+  const emergencyLabel = hasEmergencyProvider
+    ? ` | emergency=${formatProviderLabel(
+        config.aiEmergencyProvider!,
+        config.aiEmergencyModel || config.aiModel,
+        config.aiEmergencyBaseUrl,
+      )} (${emergencyReady ? 'lista' : 'FALTA AI_EMERGENCY_API_KEY'})`
+    : '';
+
   logInfo(
-    `Seccional escuchando en http://0.0.0.0:${config.port} | env=${config.nodeEnv} | provider=${config.aiProvider} (${modelLabel}) | key=${keyStatus}`,
+    `Seccional escuchando en http://0.0.0.0:${config.port} | env=${config.nodeEnv} | provider=${config.aiProvider} (${modelLabel}) | key=${keyStatus}${emergencyLabel}`,
   );
 });
 

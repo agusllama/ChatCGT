@@ -17,6 +17,10 @@ export interface AppConfig {
   aiFallbackApiKey: string;
   aiFallbackBaseUrl: string;
   aiFallbackModel: string;
+  aiEmergencyProvider?: AIProviderType;
+  aiEmergencyApiKey: string;
+  aiEmergencyBaseUrl: string;
+  aiEmergencyModel: string;
   aiTemperature: number;
   maxOutputTokens: number;
   aiTimeoutMs: number;
@@ -76,10 +80,71 @@ function parseOptionalProvider(raw: string | undefined): AIProviderType | undefi
   if (normalized === 'gemini' || normalized === 'mock' || normalized === 'openai-compatible') {
     return normalized;
   }
-  if (normalized === 'groq') {
+  if (normalized === 'groq' || normalized === 'mistral' || normalized === 'nvidia') {
     return 'openai-compatible';
   }
   return undefined;
+}
+
+type OpenAICompatibleVendor = 'groq' | 'mistral' | 'nvidia';
+
+function inferOpenAICompatibleVendor(
+  rawProvider: string | undefined,
+  apiKey: string,
+  model: string | undefined,
+): OpenAICompatibleVendor {
+  const normalizedProvider = rawProvider?.trim().toLowerCase();
+  if (normalizedProvider === 'mistral') return 'mistral';
+  if (normalizedProvider === 'nvidia') return 'nvidia';
+  if (normalizedProvider === 'groq') return 'groq';
+
+  if (apiKey.startsWith('mstrl_')) return 'mistral';
+  if (apiKey.startsWith('nvapi-')) return 'nvidia';
+  if (apiKey.startsWith('gsk_')) return 'groq';
+
+  const trimmedModel = model?.trim() ?? '';
+  if (/^(?:mistral|ministral|magistral|codestral)/i.test(trimmedModel)) {
+    return 'mistral';
+  }
+  if (/^(?:nvidia|deepseek-ai|mistralai|z-ai|minimaxai|moonshotai|stepfun-ai|poolside)\//i.test(trimmedModel)) {
+    return 'nvidia';
+  }
+  return 'groq';
+}
+
+const VENDOR_DEFAULT_BASE_URL: Record<OpenAICompatibleVendor, string> = {
+  groq: 'https://api.groq.com/openai/v1',
+  mistral: 'https://api.mistral.ai/v1',
+  nvidia: 'https://integrate.api.nvidia.com/v1',
+};
+
+function resolveOpenAICompatibleBaseUrl(
+  rawUrl: string | undefined,
+  rawProvider: string | undefined,
+  apiKey: string,
+  model: string | undefined,
+): string {
+  const explicit = rawUrl?.trim();
+  if (explicit) {
+    return explicit.replace(/\/+$/, '');
+  }
+  return VENDOR_DEFAULT_BASE_URL[inferOpenAICompatibleVendor(rawProvider, apiKey, model)];
+}
+
+function resolveDefaultOpenAICompatibleModel(
+  baseUrl: string,
+  role: 'primary' | 'fallback' | 'emergency',
+): string {
+  const lower = baseUrl.toLowerCase();
+  if (lower.includes('api.mistral.ai')) {
+    return 'mistral-small-latest';
+  }
+  if (lower.includes('integrate.api.nvidia.com')) {
+    return role === 'fallback'
+      ? 'nvidia/nemotron-3.5-lightning-30b-a3b'
+      : 'nvidia/nemotron-3-ultra-550b-a55b';
+  }
+  return 'openai/gpt-oss-120b';
 }
 
 function parseProvider(raw: string | undefined): AIProviderType {
@@ -88,19 +153,56 @@ function parseProvider(raw: string | undefined): AIProviderType {
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const aiProvider = parseProvider(env.AI_PROVIDER);
+  const aiApiKey = env.AI_API_KEY?.trim() || '';
   const aiFallbackProvider = parseOptionalProvider(env.AI_FALLBACK_PROVIDER);
+  const aiFallbackApiKey = env.AI_FALLBACK_API_KEY?.trim() || '';
+  const aiEmergencyApiKey = env.AI_EMERGENCY_API_KEY?.trim() || '';
+  const aiEmergencyProvider =
+    parseOptionalProvider(env.AI_EMERGENCY_PROVIDER) ??
+    (aiEmergencyApiKey
+      ? aiEmergencyApiKey.startsWith('AIza') || aiEmergencyApiKey.startsWith('AQ.')
+        ? 'gemini'
+        : 'openai-compatible'
+      : undefined);
   const promptRelativeOrAbs = env.PROMPT_FILE_PATH?.trim() || 'prompts/system-prompt.md';
   const promptFilePath = path.isAbsolute(promptRelativeOrAbs)
     ? promptRelativeOrAbs
     : path.resolve(process.cwd(), promptRelativeOrAbs);
 
+  const aiBaseUrl = resolveOpenAICompatibleBaseUrl(
+    env.AI_BASE_URL,
+    env.AI_PROVIDER,
+    aiApiKey,
+    env.AI_MODEL,
+  );
+  const aiFallbackBaseUrl = resolveOpenAICompatibleBaseUrl(
+    env.AI_FALLBACK_BASE_URL,
+    env.AI_FALLBACK_PROVIDER,
+    aiFallbackApiKey || (aiFallbackProvider === aiProvider ? aiApiKey : ''),
+    env.AI_FALLBACK_MODEL,
+  );
+  const aiEmergencyBaseUrl = resolveOpenAICompatibleBaseUrl(
+    env.AI_EMERGENCY_BASE_URL,
+    env.AI_EMERGENCY_PROVIDER,
+    aiEmergencyApiKey,
+    env.AI_EMERGENCY_MODEL,
+  );
+
   const defaultModel =
-    aiProvider === 'gemini' ? 'gemma-4-31b-it' : 'openai/gpt-oss-120b';
+    aiProvider === 'gemini'
+      ? 'gemma-4-31b-it'
+      : resolveDefaultOpenAICompatibleModel(aiBaseUrl, 'primary');
   const defaultFallbackModel =
     (!aiFallbackProvider && aiProvider === 'gemini') || aiFallbackProvider === 'gemini'
       ? 'gemma-4-26b-a4b-it'
       : aiFallbackProvider === 'openai-compatible'
-        ? 'openai/gpt-oss-120b'
+        ? resolveDefaultOpenAICompatibleModel(aiFallbackBaseUrl, 'fallback')
+        : '';
+  const defaultEmergencyModel =
+    aiEmergencyProvider === 'gemini'
+      ? 'gemini-3.5-flash-lite'
+      : aiEmergencyProvider === 'openai-compatible'
+        ? resolveDefaultOpenAICompatibleModel(aiEmergencyBaseUrl, 'emergency')
         : '';
 
   return {
@@ -110,15 +212,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     trustCloudflare: parseBoolean(env.TRUST_CLOUDFLARE, false),
     sessionSecret: env.SESSION_SECRET?.trim() || EPHEMERAL_SECRET,
     aiProvider,
-    aiApiKey: env.AI_API_KEY?.trim() || '',
-    aiBaseUrl: (env.AI_BASE_URL?.trim() || 'https://api.groq.com/openai/v1').replace(/\/+$/, ''),
+    aiApiKey,
+    aiBaseUrl,
     aiModel: env.AI_MODEL?.trim() || defaultModel,
     aiFallbackProvider,
-    aiFallbackApiKey: env.AI_FALLBACK_API_KEY?.trim() || '',
-    aiFallbackBaseUrl: (
-      env.AI_FALLBACK_BASE_URL?.trim() || 'https://api.groq.com/openai/v1'
-    ).replace(/\/+$/, ''),
+    aiFallbackApiKey,
+    aiFallbackBaseUrl,
     aiFallbackModel: env.AI_FALLBACK_MODEL?.trim() || defaultFallbackModel,
+    aiEmergencyProvider,
+    aiEmergencyApiKey,
+    aiEmergencyBaseUrl,
+    aiEmergencyModel: env.AI_EMERGENCY_MODEL?.trim() || defaultEmergencyModel,
     aiTemperature: parseTemperature(env.AI_TEMPERATURE, 0.8),
     maxOutputTokens: parsePositiveInt(env.MAX_OUTPUT_TOKENS, 350),
     aiTimeoutMs: parsePositiveInt(env.AI_TIMEOUT_MS, 30000),

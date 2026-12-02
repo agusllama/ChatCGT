@@ -694,4 +694,77 @@ describe('Chat CGT API integration', () => {
       logSpy.mockRestore();
     }
   });
+
+  it('POST /api/chat fails over through both Gemini models to Groq emergency without leaking secrets', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const encoder = new TextEncoder();
+
+    const fakeFetch = vi.fn(async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.includes('gemma-4-31b-it')) {
+        return new Response('Rate limit on 31B', { status: 429 });
+      }
+      if (target.includes('gemma-4-26b-a4b-it')) {
+        return new Response('Internal error on 26B', { status: 500 });
+      }
+      expect(target).toBe('https://api.groq.com/openai/v1/chat/completions');
+      const groqSse = [
+        'data: {"choices":[{"delta":{"reasoning":"oculto"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"Guardia mínima de Groq en acción, compañero."}}]}\n\n',
+        'data: [DONE]\n\n',
+      ].join('');
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(groqSse));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const config = makeTestConfig({
+      aiProvider: 'gemini',
+      aiApiKey: 'AIza_primary_super_secret',
+      aiModel: 'gemma-4-31b-it',
+      aiFallbackModel: 'gemma-4-26b-a4b-it',
+      aiEmergencyProvider: 'openai-compatible',
+      aiEmergencyBaseUrl: 'https://api.groq.com/openai/v1',
+      aiEmergencyModel: 'openai/gpt-oss-120b',
+      aiEmergencyApiKey: 'gsk_emergency_super_secret',
+      aiPrimaryTimeoutMs: 8000,
+    });
+
+    const { app } = createApp({
+      config,
+      aiProvider: createAIProvider(config, fakeFetch),
+    });
+
+    const healthRes = await request(app).get('/api/health');
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.body.configured).toBe(true);
+    expect(JSON.stringify(healthRes.body)).not.toContain('gsk_emergency_super_secret');
+
+    const agent = request.agent(app);
+    await agent.get('/api/session');
+
+    try {
+      const res = await agent.post('/api/chat').send({
+        messages: [{ role: 'user', content: 'Maradona era buen jugador?' }],
+      });
+      expect(res.status).toBe(200);
+      expect(res.text).toContain('Guardia mínima de Groq en acción, compañero.');
+      expect(res.text).not.toContain('oculto');
+      expect(res.text).toContain('"type":"done"');
+      expect(fakeFetch).toHaveBeenCalledTimes(3);
+      expect(logSpy).toHaveBeenCalledWith(
+        expect.stringMatching(
+          /^\[[^\]]+\] \[ChatCGT\] \[[a-f0-9]+\] OK \(fallback desde gemini:gemma-4-26b-a4b-it\) -> groq:openai\/gpt-oss-120b \| ttft=\d+ms total=\d+ms chunks=\d+$/,
+        ),
+      );
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
 });

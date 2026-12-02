@@ -13,10 +13,17 @@ export function createHealthRouter(config: AppConfig): Router {
         config.aiFallbackApiKey.length > 0 ||
         (config.aiFallbackProvider === config.aiProvider &&
           config.aiApiKey.length > 0));
+    const hasEmergencyConfigured =
+      Boolean(config.aiEmergencyProvider) &&
+      (config.aiEmergencyProvider === 'mock' ||
+        config.aiEmergencyApiKey.length > 0 ||
+        (config.aiEmergencyProvider === config.aiProvider &&
+          config.aiApiKey.length > 0));
     const configured =
       config.aiProvider === 'mock' ||
       config.aiApiKey.length > 0 ||
-      hasFallbackConfigured;
+      hasFallbackConfigured ||
+      hasEmergencyConfigured;
     res.json({
       ok: true,
       status: 'en_asamblea',

@@ -1121,4 +1121,468 @@ describe('AIProvider adapters', () => {
       }),
     ).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_AUTH_ERROR' });
   });
+
+  it('loadConfig parses AI_EMERGENCY_* env vars and 3-tier chain falls back from Gemini primary -> Gemini fallback -> Groq emergency', async () => {
+    vi.useFakeTimers();
+    try {
+      const autoEmergencyCfg = loadConfig({
+        AI_PROVIDER: 'gemini',
+        AI_API_KEY: 'AIza_primary',
+        AI_EMERGENCY_API_KEY: 'gsk_auto_emergency',
+      });
+      expect(autoEmergencyCfg.aiEmergencyProvider).toBe('openai-compatible');
+      expect(autoEmergencyCfg.aiEmergencyBaseUrl).toBe('https://api.groq.com/openai/v1');
+      expect(autoEmergencyCfg.aiEmergencyModel).toBe('openai/gpt-oss-120b');
+
+      const cfg = loadConfig({
+        AI_PROVIDER: 'gemini',
+        AI_API_KEY: 'AIza_primary_secret',
+        AI_MODEL: 'gemma-4-31b-it',
+        AI_FALLBACK_MODEL: 'gemma-4-26b-a4b-it',
+        AI_EMERGENCY_PROVIDER: 'groq',
+        AI_EMERGENCY_BASE_URL: 'https://api.groq.com/openai/v1/',
+        AI_EMERGENCY_MODEL: 'openai/gpt-oss-120b',
+        AI_EMERGENCY_API_KEY: 'gsk_emergency_secret',
+        AI_PRIMARY_TIMEOUT_MS: '8000',
+      });
+      expect(cfg.aiEmergencyProvider).toBe('openai-compatible');
+      expect(cfg.aiEmergencyBaseUrl).toBe('https://api.groq.com/openai/v1');
+      expect(cfg.aiEmergencyModel).toBe('openai/gpt-oss-120b');
+
+      const encoder = new TextEncoder();
+      const groqSse = [
+        'data: {"choices":[{"delta":{"reasoning":"pensamiento secreto"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"Atiende Groq de emergencia."}}]}\n\n',
+        'data: [DONE]\n\n',
+      ].join('');
+
+      const fakeFetch = vi.fn(async (url: string | URL | Request) => {
+        const target = String(url);
+        if (target.includes('gemma-4-31b-it') || target.includes('gemma-4-26b-a4b-it')) {
+          return new Response(
+            JSON.stringify({
+              error: { code: 503, message: 'High demand', status: 'UNAVAILABLE' },
+            }),
+            { status: 503, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        expect(target).toBe('https://api.groq.com/openai/v1/chat/completions');
+        return new Response(streamFromChunks([encoder.encode(groqSse)]), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }) as unknown as typeof fetch;
+
+      const provider = createAIProvider(cfg, fakeFetch);
+      expect(provider.name).toBe('gemini->gemini->openai-compatible');
+
+      let resolved: unknown = null;
+      const streamPromise = provider.openStream({
+        systemPrompt: 'Sos Chat CGT',
+        messages: [{ role: 'user', content: 'Hola' }],
+        temperature: 0.8,
+        maxOutputTokens: 350,
+        timeoutMs: 30000,
+        signal: new AbortController().signal,
+        onResolved: (info) => {
+          resolved = info;
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(600 + 600);
+      const stream = await streamPromise;
+      let out = '';
+      for await (const delta of stream) out += delta;
+
+      expect(out).toBe('Atiende Groq de emergencia.');
+      expect(out).not.toContain('pensamiento secreto');
+      expect(fakeFetch).toHaveBeenCalledTimes(5); // 2x 31B + 2x 26B + 1x Groq
+      expect(resolved).toEqual({
+        providerLabel: 'groq:openai/gpt-oss-120b',
+        viaFallback: true,
+        fallbackFrom: 'gemini:gemma-4-26b-a4b-it',
+      });
+
+      const calls = (fakeFetch as unknown as ReturnType<typeof vi.fn>).mock.calls;
+      const groqBody = JSON.parse(calls[4][1].body as string);
+      expect(groqBody.model).toBe('openai/gpt-oss-120b');
+      expect(groqBody.reasoning_effort).toBe('low');
+      expect(groqBody.max_completion_tokens).toBe(700);
+      expect((calls[4][1].headers as Record<string, string>).Authorization).toBe(
+        'Bearer gsk_emergency_secret',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('3-tier chain bounds both Gemini models with priming timeout, skips shared Gemini auth error, and handles triple 503', async () => {
+    const encoder = new TextEncoder();
+    const cfg = loadConfig({
+      AI_PROVIDER: 'gemini',
+      AI_API_KEY: 'AIza_primary_secret',
+      AI_MODEL: 'gemma-4-31b-it',
+      AI_FALLBACK_MODEL: 'gemma-4-26b-a4b-it',
+      AI_EMERGENCY_PROVIDER: 'groq',
+      AI_EMERGENCY_MODEL: 'llama-3.3-70b-versatile',
+      AI_EMERGENCY_API_KEY: 'gsk_emergency_secret',
+      AI_PRIMARY_TIMEOUT_MS: '25',
+      AI_TIMEOUT_MS: '5000',
+    });
+
+    // 1) Both Gemini models hang -> each times out at 25ms -> Groq responds
+    const hangingGeminiFetch = vi.fn(
+      (url: string | URL | Request, init?: RequestInit) => {
+        const target = String(url);
+        if (target.includes('generativelanguage.googleapis.com')) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              'abort',
+              () =>
+                reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError')),
+              { once: true },
+            );
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            streamFromChunks([
+              encoder.encode(
+                'data: {"choices":[{"delta":{"content":"Groq salvó los dos cuelgues."}}]}\n\n',
+              ),
+              encoder.encode('data: [DONE]\n\n'),
+            ]),
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+          ),
+        );
+      },
+    ) as unknown as typeof fetch;
+
+    const hangProvider = createAIProvider(cfg, hangingGeminiFetch);
+    const hangStream = await hangProvider.openStream({
+      systemPrompt: 'Sos Chat CGT',
+      messages: [{ role: 'user', content: 'Hola' }],
+      temperature: 0.8,
+      maxOutputTokens: 350,
+      timeoutMs: cfg.aiTimeoutMs,
+      signal: new AbortController().signal,
+    });
+    let hangOut = '';
+    for await (const delta of hangStream) hangOut += delta;
+    expect(hangOut).toBe('Groq salvó los dos cuelgues.');
+    expect(hangingGeminiFetch).toHaveBeenCalledTimes(3); // 31B + 26B + Groq
+
+    // 2) Invalid Google AI Studio key skips redundant Gemini 26B and jumps straight to Groq
+    const authJumpFetch = vi.fn(async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.includes('generativelanguage.googleapis.com')) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: 'API key not valid.',
+              details: [{ reason: 'API_KEY_INVALID' }],
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        streamFromChunks([
+          encoder.encode(
+            'data: {"choices":[{"delta":{"content":"Groq ante credencial vencida."}}]}\n\n',
+          ),
+          encoder.encode('data: [DONE]\n\n'),
+        ]),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const authJumpProvider = createAIProvider(cfg, authJumpFetch);
+    const authStream = await authJumpProvider.openStream({
+      systemPrompt: 'Sos Chat CGT',
+      messages: [{ role: 'user', content: 'Hola' }],
+      temperature: 0.8,
+      maxOutputTokens: 350,
+      timeoutMs: 5000,
+      signal: new AbortController().signal,
+    });
+    let authOut = '';
+    for await (const delta of authStream) authOut += delta;
+    expect(authOut).toBe('Groq ante credencial vencida.');
+    expect(authJumpFetch).toHaveBeenCalledTimes(2); // 31B + Groq (skipped 26B)
+
+    // 3) Safety block on primary must NOT fall back to 26B or Groq
+    const safetyFetch = vi.fn(async () => {
+      return new Response(
+        streamFromChunks([
+          encoder.encode('data: {"promptFeedback":{"blockReason":"SAFETY"}}\n\n'),
+        ]),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }) as unknown as typeof fetch;
+
+    await expect(
+      createAIProvider(cfg, safetyFetch).openStream({
+        systemPrompt: 'Sos Chat CGT',
+        messages: [{ role: 'user', content: 'bloqueado' }],
+        temperature: 0.8,
+        maxOutputTokens: 350,
+        timeoutMs: 5000,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toMatchObject({ status: 422, code: 'UPSTREAM_CONTENT_BLOCKED' });
+    expect(safetyFetch).toHaveBeenCalledTimes(1);
+
+    // 4) Unconfigured emergency (empty key) stays inactive; triple 503 when configured classifies 503 saturation
+    const unconfiguredEmergencyCfg = loadConfig({
+      AI_PROVIDER: 'gemini',
+      AI_API_KEY: 'AIza_primary_secret',
+      AI_MODEL: 'gemma-4-31b-it',
+      AI_FALLBACK_MODEL: 'gemma-4-26b-a4b-it',
+      AI_EMERGENCY_PROVIDER: 'groq',
+      AI_EMERGENCY_API_KEY: '',
+    });
+    expect(createAIProvider(unconfiguredEmergencyCfg, safetyFetch).name).toBe('gemini');
+
+    vi.useFakeTimers();
+    try {
+      const triple503Cfg = loadConfig({
+        AI_PROVIDER: 'gemini',
+        AI_API_KEY: 'AIza_primary_secret',
+        AI_MODEL: 'gemma-4-31b-it',
+        AI_FALLBACK_MODEL: 'gemma-4-26b-a4b-it',
+        AI_EMERGENCY_PROVIDER: 'groq',
+        AI_EMERGENCY_MODEL: 'llama-3.3-70b-versatile',
+        AI_EMERGENCY_API_KEY: 'gsk_emergency_secret',
+        AI_PRIMARY_TIMEOUT_MS: '8000',
+        AI_TIMEOUT_MS: '15000',
+      });
+      const triple503Fetch = vi.fn(async () => {
+        return new Response(
+          JSON.stringify({
+            error: { code: 503, message: 'AIza_primary_secret gsk_emergency_secret' },
+          }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch;
+
+      const settled = createAIProvider(triple503Cfg, triple503Fetch)
+        .openStream({
+          systemPrompt: 'Sos Chat CGT',
+          messages: [{ role: 'user', content: 'Hola' }],
+          temperature: 0.8,
+          maxOutputTokens: 350,
+          timeoutMs: 15000,
+          signal: new AbortController().signal,
+        })
+        .then(
+          () => null,
+          (err) => err,
+        );
+      await vi.advanceTimersByTimeAsync(1200);
+      const tripleErr = await settled;
+      expect(tripleErr).toMatchObject({
+        status: 503,
+        code: 'UPSTREAM_ERROR',
+      });
+      expect((tripleErr as AIProviderError).message).toContain('saturados');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('supports mistral emergency alias, auto baseUrl/model detection, and 402 billing/subscription mapping', async () => {
+    const encoder = new TextEncoder();
+    const mistralCfg = loadConfig({
+      AI_PROVIDER: 'gemini',
+      AI_API_KEY: 'AIza_primary_secret',
+      AI_MODEL: 'gemma-4-31b-it',
+      AI_FALLBACK_MODEL: 'gemma-4-26b-a4b-it',
+      AI_EMERGENCY_PROVIDER: 'mistral',
+      AI_EMERGENCY_API_KEY: 'mstrl_test_secret',
+    });
+    expect(mistralCfg.aiEmergencyProvider).toBe('openai-compatible');
+    expect(mistralCfg.aiEmergencyBaseUrl).toBe('https://api.mistral.ai/v1');
+    expect(mistralCfg.aiEmergencyModel).toBe('mistral-small-latest');
+
+    const autoMistralCfg = loadConfig({
+      AI_PROVIDER: 'gemini',
+      AI_API_KEY: 'AIza_primary_secret',
+      AI_EMERGENCY_API_KEY: 'mstrl_test_secret',
+    });
+    expect(autoMistralCfg.aiEmergencyProvider).toBe('openai-compatible');
+    expect(autoMistralCfg.aiEmergencyBaseUrl).toBe('https://api.mistral.ai/v1');
+    expect(autoMistralCfg.aiEmergencyModel).toBe('mistral-small-latest');
+
+    const mistralSuccessFetch = vi.fn(async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.includes('generativelanguage.googleapis.com')) {
+        return new Response('Rate limited', { status: 429 });
+      }
+      expect(target).toBe('https://api.mistral.ai/v1/chat/completions');
+      return new Response(
+        streamFromChunks([
+          encoder.encode(
+            'data: {"choices":[{"delta":{"content":"Atiende Mistral desde el sindicato."}}]}\n\n',
+          ),
+          encoder.encode('data: [DONE]\n\n'),
+        ]),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }) as unknown as typeof fetch;
+
+    let resolvedMistral: unknown = null;
+    const mistralStream = await createAIProvider(mistralCfg, mistralSuccessFetch).openStream({
+      systemPrompt: 'Sos Chat CGT',
+      messages: [{ role: 'user', content: 'Hola' }],
+      temperature: 0.8,
+      maxOutputTokens: 350,
+      timeoutMs: 10000,
+      signal: new AbortController().signal,
+      onResolved: (info) => {
+        resolvedMistral = info;
+      },
+    });
+    let mistralOut = '';
+    for await (const delta of mistralStream) mistralOut += delta;
+    expect(mistralOut).toBe('Atiende Mistral desde el sindicato.');
+    expect(resolvedMistral).toEqual({
+      providerLabel: 'mistral:mistral-small-latest',
+      viaFallback: true,
+      fallbackFrom: 'gemini:gemma-4-26b-a4b-it',
+    });
+
+    const mistral402Fetch = vi.fn(async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.includes('generativelanguage.googleapis.com')) {
+        return new Response('Rate limited', { status: 429 });
+      }
+      return new Response(
+        JSON.stringify({
+          type: 'billing_no_api_budget_configured',
+          message: 'You need a subscription to access this API.',
+        }),
+        { status: 402, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    await expect(
+      createAIProvider(mistralCfg, mistral402Fetch).openStream({
+        systemPrompt: 'Sos Chat CGT',
+        messages: [{ role: 'user', content: 'Hola' }],
+        temperature: 0.8,
+        maxOutputTokens: 350,
+        timeoutMs: 10000,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: 'UPSTREAM_AUTH_ERROR',
+      message: expect.stringContaining('Mistral'),
+    });
+  });
+
+  it('supports nvidia alias, sends enable_thinking=false for Nemotron 3 on NVIDIA NIM, and fails over NVIDIA -> NVIDIA -> Gemini', async () => {
+    const encoder = new TextEncoder();
+    const nvCfg = loadConfig({
+      AI_PROVIDER: 'nvidia',
+      AI_API_KEY: 'nvapi-secret-test',
+      AI_MODEL: 'nvidia/nemotron-3-ultra-550b-a55b',
+      AI_FALLBACK_PROVIDER: 'nvidia',
+      AI_FALLBACK_MODEL: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+      AI_EMERGENCY_PROVIDER: 'gemini',
+      AI_EMERGENCY_MODEL: 'gemini-3.5-flash-lite',
+      AI_EMERGENCY_API_KEY: 'AIza_emergency_secret',
+      AI_PRIMARY_TIMEOUT_MS: '8000',
+    });
+
+    expect(nvCfg.aiProvider).toBe('openai-compatible');
+    expect(nvCfg.aiBaseUrl).toBe('https://integrate.api.nvidia.com/v1');
+    expect(nvCfg.aiFallbackProvider).toBe('openai-compatible');
+    expect(nvCfg.aiFallbackBaseUrl).toBe('https://integrate.api.nvidia.com/v1');
+    expect(nvCfg.aiFallbackModel).toBe('nvidia/nemotron-3.5-lightning-30b-a3b');
+    expect(nvCfg.aiEmergencyProvider).toBe('gemini');
+    expect(nvCfg.aiEmergencyModel).toBe('gemini-3.5-flash-lite');
+
+    // 1) Primary NVIDIA 503 -> fallback NVIDIA Nemotron succeeds with chat_template_kwargs
+    const nvFallbackFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(init?.body as string);
+      if (body.model === 'nvidia/nemotron-3-ultra-550b-a55b') {
+        expect(body.chat_template_kwargs).toEqual({ enable_thinking: false });
+        return new Response('Overloaded', { status: 503 });
+      }
+      expect(body.model).toBe('nvidia/nemotron-3.5-lightning-30b-a3b');
+      expect(body.chat_template_kwargs).toEqual({ enable_thinking: false });
+      return new Response(
+        streamFromChunks([
+          encoder.encode(
+            'data: {"choices":[{"delta":{"content":"Atiende Nemotron Lightning, compañero."}}]}\n\n',
+          ),
+          encoder.encode('data: [DONE]\n\n'),
+        ]),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }) as unknown as typeof fetch;
+
+    let resolvedNv: unknown = null;
+    const nvStream = await createAIProvider(nvCfg, nvFallbackFetch).openStream({
+      systemPrompt: 'Sos Chat CGT',
+      messages: [{ role: 'user', content: 'Hola' }],
+      temperature: 0.8,
+      maxOutputTokens: 350,
+      timeoutMs: 15000,
+      signal: new AbortController().signal,
+      onResolved: (info) => {
+        resolvedNv = info;
+      },
+    });
+    let nvOut = '';
+    for await (const d of nvStream) nvOut += d;
+    expect(nvOut).toBe('Atiende Nemotron Lightning, compañero.');
+    expect(resolvedNv).toEqual({
+      providerLabel: 'nvidia:nvidia/nemotron-3.5-lightning-30b-a3b',
+      viaFallback: true,
+      fallbackFrom: 'nvidia:nvidia/nemotron-3-ultra-550b-a55b',
+    });
+
+    // 2) Both NVIDIA models fail -> Gemini emergency succeeds
+    const nvDualFailToGeminiFetch = vi.fn(async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.includes('integrate.api.nvidia.com')) {
+        return new Response('Rate limited', { status: 429 });
+      }
+      expect(target).toContain('gemini-3.5-flash-lite:streamGenerateContent');
+      return new Response(
+        streamFromChunks([
+          encoder.encode(
+            'data: {"candidates":[{"content":{"parts":[{"text":"Atiende Gemini Lite de emergencia."}]}}]}\n\n',
+          ),
+        ]),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }) as unknown as typeof fetch;
+
+    let resolvedEmerg: unknown = null;
+    const emergStream = await createAIProvider(nvCfg, nvDualFailToGeminiFetch).openStream({
+      systemPrompt: 'Sos Chat CGT',
+      messages: [{ role: 'user', content: 'Hola' }],
+      temperature: 0.8,
+      maxOutputTokens: 350,
+      timeoutMs: 15000,
+      signal: new AbortController().signal,
+      onResolved: (info) => {
+        resolvedEmerg = info;
+      },
+    });
+    let emergOut = '';
+    for await (const d of emergStream) emergOut += d;
+    expect(emergOut).toBe('Atiende Gemini Lite de emergencia.');
+    expect(nvDualFailToGeminiFetch).toHaveBeenCalledTimes(3);
+    expect(resolvedEmerg).toEqual({
+      providerLabel: 'gemini:gemini-3.5-flash-lite',
+      viaFallback: true,
+      fallbackFrom: 'nvidia:nvidia/nemotron-3.5-lightning-30b-a3b',
+    });
+  });
 });
