@@ -42,6 +42,7 @@ const WAITING_STATUSES = [
   'Juntando quórum en la mesa chica...',
   'Consultando el Convenio Colectivo 404/26...',
   'Cebando unos mates antes de dictaminar...',
+  'Comiendo unas facturas en la mesa de entradas...',
   'Pidiendo aval al secretario general...',
   'Afinando el bombo seccional...',
 ];
@@ -217,9 +218,10 @@ export function useChatStore() {
         if (!isCurrentRequest()) return;
         statusIdx = (statusIdx + 1) % WAITING_STATUSES.length;
         setWaitingStatus(WAITING_STATUSES[statusIdx]);
-      }, 1500);
+      }, 1400);
 
-      let receivedAnyToken = false;
+      let bufferedContent = '';
+      let committedResponse = false;
       let reportedError = false;
 
       const removeEmptyAssistant = () => {
@@ -237,13 +239,11 @@ export function useChatStore() {
         );
       };
 
-      const appendDelta = (deltaText: string) => {
-        if (!isCurrentRequest()) return;
-        if (!receivedAnyToken) {
-          receivedAnyToken = true;
-          window.clearInterval(statusTimer);
-          setWaitingStatus('');
-        }
+      const commitFullResponse = (fullText: string) => {
+        if (!isCurrentRequest() || committedResponse || !fullText) return;
+        committedResponse = true;
+        window.clearInterval(statusTimer);
+        setWaitingStatus('');
         setConversations((prev) =>
           prev.map((c) =>
             c.id === convId
@@ -252,7 +252,7 @@ export function useChatStore() {
                   updatedAt: Date.now(),
                   messages: c.messages.map((m) =>
                     m.id === assistantPlaceholderId
-                      ? { ...m, content: m.content + deltaText }
+                      ? { ...m, content: fullText }
                       : m,
                   ),
                 }
@@ -274,7 +274,7 @@ export function useChatStore() {
             message?: string;
           };
           if (event.type === 'delta' && typeof event.text === 'string') {
-            appendDelta(event.text);
+            bufferedContent += event.text;
           } else if (event.type === 'error') {
             reportedError = true;
             removeEmptyAssistant();
@@ -286,6 +286,7 @@ export function useChatStore() {
             }
             return 'error';
           } else if (event.type === 'done') {
+            commitFullResponse(bufferedContent);
             return 'done';
           }
         } catch {
@@ -362,6 +363,10 @@ export function useChatStore() {
             if (outcome === 'done' || outcome === 'error') return;
           }
         }
+
+        if (!reportedError && !controller.signal.aborted && bufferedContent.length > 0) {
+          commitFullResponse(bufferedContent);
+        }
       } catch (err) {
         const wasAborted =
           controller.signal.aborted ||
@@ -379,7 +384,7 @@ export function useChatStore() {
         }
       } finally {
         window.clearInterval(statusTimer);
-        if (!receivedAnyToken) {
+        if (!committedResponse) {
           removeEmptyAssistant();
           if (!reportedError && !controller.signal.aborted && isCurrentRequest()) {
             setErrorBanner(
