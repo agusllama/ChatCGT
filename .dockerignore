@@ -1,0 +1,12 @@
+node_modules
+dist
+.git
+.gitignore
+.vercel
+.env
+.env.*
+coverage
+*.log
+.DS_Store
+Thumbs.db
+README.md

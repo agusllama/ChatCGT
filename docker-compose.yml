@@ -1,0 +1,42 @@
+services:
+  chatcgt:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: chatcgt
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      TRUST_PROXY: "${TRUST_PROXY:-true}"
+      TRUST_CLOUDFLARE: "${TRUST_CLOUDFLARE:-false}"
+      SESSION_SECRET: "${SESSION_SECRET:-}"
+      AI_PROVIDER: "${AI_PROVIDER:-gemini}"
+      AI_API_KEY: "${AI_API_KEY:-}"
+      AI_BASE_URL: "${AI_BASE_URL:-https://api.groq.com/openai/v1}"
+      AI_MODEL: "${AI_MODEL:-gemma-4-31b-it}"
+      AI_FALLBACK_PROVIDER: "${AI_FALLBACK_PROVIDER:-}"
+      AI_FALLBACK_API_KEY: "${AI_FALLBACK_API_KEY:-}"
+      AI_FALLBACK_BASE_URL: "${AI_FALLBACK_BASE_URL:-https://api.groq.com/openai/v1}"
+      AI_FALLBACK_MODEL: "${AI_FALLBACK_MODEL:-gemma-4-26b-a4b-it}"
+      AI_TEMPERATURE: "${AI_TEMPERATURE:-0.8}"
+      MAX_OUTPUT_TOKENS: "${MAX_OUTPUT_TOKENS:-350}"
+      AI_TIMEOUT_MS: "${AI_TIMEOUT_MS:-30000}"
+      AI_PRIMARY_TIMEOUT_MS: "${AI_PRIMARY_TIMEOUT_MS:-}"
+      PROMPT_FILE_PATH: "${PROMPT_FILE_PATH:-prompts/system-prompt.md}"
+      MAX_MESSAGE_CHARS: "${MAX_MESSAGE_CHARS:-1000}"
+      MAX_HISTORY_MESSAGES: "${MAX_HISTORY_MESSAGES:-6}"
+      MAX_HISTORY_CHARS: "${MAX_HISTORY_CHARS:-2000}"
+      RATE_LIMIT_SESSION_PER_MIN: "${RATE_LIMIT_SESSION_PER_MIN:-8}"
+      RATE_LIMIT_SESSION_PER_HOUR: "${RATE_LIMIT_SESSION_PER_HOUR:-45}"
+      RATE_LIMIT_IP_PER_MIN: "${RATE_LIMIT_IP_PER_MIN:-35}"
+      RATE_LIMIT_IP_PER_HOUR: "${RATE_LIMIT_IP_PER_HOUR:-250}"
+      RATE_LIMIT_ANON_IP_PER_MIN: "${RATE_LIMIT_ANON_IP_PER_MIN:-4}"
+      RATE_LIMIT_ANON_IP_PER_HOUR: "${RATE_LIMIT_ANON_IP_PER_HOUR:-15}"
+      GLOBAL_RATE_LIMIT_PER_MIN: "${GLOBAL_RATE_LIMIT_PER_MIN:-35}"
+      GLOBAL_DAILY_REQUEST_LIMIT: "${GLOBAL_DAILY_REQUEST_LIMIT:-800}"
+    # Opcional si desplegás desde Git en la VPS y querés editar el prompt sin reconstruir:
+    # volumes:
+    #   - ./prompts:/app/prompts:ro
