@@ -68,12 +68,13 @@ module.exports = {
           '0%': { opacity: '0', transform: 'translateY(6px)' },
           '100%': { opacity: '1', transform: 'translateY(0)' },
         },
-        marchThump: {
-          '0%, 100%': { transform: 'scale(1.02) translate(0px, 0px)' },
-          '18%': { transform: 'scale(1.032) translate(-1px, 1px)' },
-          '36%': { transform: 'scale(1.022) translate(1px, -1px)' },
-          '54%': { transform: 'scale(1.034) translate(0px, 1px)' },
-          '72%': { transform: 'scale(1.02) translate(-1px, 0px)' },
+        kenBurnsIn: {
+          '0%': { transform: 'scale(1.005) translate3d(0%, 0%, 0)' },
+          '100%': { transform: 'scale(1.075) translate3d(-0.8%, -0.4%, 0)' },
+        },
+        kenBurnsAlt: {
+          '0%': { transform: 'scale(1.01) translate3d(-0.4%, 0.2%, 0)' },
+          '100%': { transform: 'scale(1.075) translate3d(0.7%, -0.4%, 0)' },
         },
         newsTicker: {
           '0%': { transform: 'translateX(0%)' },
@@ -86,7 +87,8 @@ module.exports = {
         stickRight: 'stickSwingRight 0.55s ease-in-out infinite',
         pulseRing: 'pulseRing 1.1s ease-out infinite',
         fadeSlideIn: 'fadeSlideIn 0.2s ease-out',
-        marchThump: 'marchThump 1.1s ease-in-out infinite',
+        kenBurnsIn: 'kenBurnsIn 6.5s ease-out forwards',
+        kenBurnsAlt: 'kenBurnsAlt 6.5s ease-out forwards',
         newsTicker: 'newsTicker 28s linear infinite',
       },
     },

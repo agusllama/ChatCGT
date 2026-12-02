@@ -10,42 +10,69 @@ const MARCHA_SLIDES = [
     src: '/paro-marcha-1.jpg',
     alt: 'Columna gremial con bombos y banderas marchando por la avenida',
     volanta: 'ÚLTIMO MOMENTO',
-    location: 'MÓVIL EN VIVO · AV. 9 DE JULIO',
+    location: 'MÓVIL EN VIVO · AV. DE MAYO',
     headline: 'CORTARON LAS CALLES: PARO GENERAL DE LA CGT',
     subheadline:
       'Intentaron aumentar la productividad y las columnas sindicales coparon la avenida con bombos.',
   },
   {
+    src: '/paro-marcha-4.jpg',
+    alt: 'Multitud sindical cortando la Avenida 9 de Julio frente al Obelisco con bombos y banderas',
+    volanta: 'CAOS DE TRÁNSITO',
+    location: 'MÓVIL EN VIVO · AV. 9 DE JULIO Y OBELISCO',
+    headline: 'CORTE TOTAL EN LA 9 DE JULIO CON BOMBOS Y BANDERAS',
+    subheadline:
+      'Miles de afiliados bloquearon todos los carriles frente al Obelisco en repudio al ajuste.',
+  },
+  {
     src: '/paro-marcha-2.jpg',
     alt: 'Movilización gremial frente a la sede sindical con banderas',
-    volanta: 'ALERTA DE TRÁNSITO',
-    location: 'MÓVIL EN VIVO · SEDE GREMIAL',
+    volanta: 'ALERTA GREMIAL',
+    location: 'MÓVIL EN VIVO · SEDE SINDICAL',
     headline: 'PIQUETE TOTAL EN LA PUERTA: NO SE ATIENDE HOY',
     subheadline:
       'Gremios en asamblea permanente bloquean los accesos hasta nuevo aviso.',
   },
   {
+    src: '/paro-marcha-5.jpg',
+    alt: 'Delegados con mate haciendo choripanes y olla popular en medio de la avenida cortada',
+    volanta: 'EN DIRECTO',
+    location: 'MÓVIL EN VIVO · CORTE Y OLLA POPULAR',
+    headline: 'PARRILLA, CHORIPANES Y OLLA POPULAR EN PLENA AVENIDA',
+    subheadline:
+      'Delegados montaron acampe con mate y asado para sostener la medida de fuerza.',
+  },
+  {
     src: '/paro-marcha-3.jpg',
     alt: 'Marcha gremial con bombos, carteles y micros en la avenida',
     volanta: 'COBERTURA ESPECIAL',
-    location: 'MÓVIL EN VIVO · AV. DE MAYO',
-    headline: 'CAOS EN EL CENTRO POR CORTE DE CALLES Y BOMBOS',
+    location: 'MÓVIL EN VIVO · CONGRESO',
+    headline: 'COLUMNAS Y MICROS COPAN EL CENTRO POR TIEMPO INDETERMINADO',
     subheadline:
-      'Redoblantes, bombos y olla popular mantienen frenado el laburo en toda la zona.',
+      'Redoblantes y bombos mantienen frenado el laburo en toda la zona.',
   },
 ];
 
 const TICKER_ITEMS =
   'CORTARON AV. 9 DE JULIO, AV. DE MAYO Y CORRIENTES  •  PARO GENERAL DE LA CGT TRAS INTENTO PATRONAL DE AUMENTAR LA PRODUCTIVIDAD  •  BOMBOS, REDOBLANTES Y CHORIPANES EN LA PUERTA DE LA SEDE  •  SE SUSPENDEN LAS CONSULTAS HASTA QUE TERMINEN LOS BOMBOS  •  ';
 
-const SLIDE_INTERVAL_MS = 5500;
+const SLIDE_INTERVAL_MS = 5000;
 
 export function ParoOverlay({ remainingSeconds }: ParoOverlayProps) {
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [{ activeIndex, prevIndex }, setSlideState] = useState<{
+    activeIndex: number;
+    prevIndex: number | null;
+  }>({
+    activeIndex: 0,
+    prevIndex: null,
+  });
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      setActiveIndex((prev) => (prev + 1) % MARCHA_SLIDES.length);
+      setSlideState((prev) => ({
+        prevIndex: prev.activeIndex,
+        activeIndex: (prev.activeIndex + 1) % MARCHA_SLIDES.length,
+      }));
     }, SLIDE_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, []);
@@ -62,19 +89,23 @@ export function ParoOverlay({ remainingSeconds }: ParoOverlayProps) {
       <div className="relative flex aspect-[4/3] max-h-full w-full max-w-[1080px] flex-col rounded-2xl bg-gradient-to-b from-[#2e2e34] via-[#18181b] to-[#101012] p-[4px] shadow-[0_24px_70px_rgba(0,0,0,0.88)] ring-1 ring-white/15 sm:aspect-auto sm:h-full sm:max-h-[620px] sm:p-[6px]">
         {/* Pantalla de transmisión */}
         <div className="relative flex-1 overflow-hidden rounded-[11px] bg-black ring-1 ring-inset ring-white/10 sm:rounded-[12px]">
-          {/* Fotos de marcha gremial con crossfade y pulso de bombo */}
-          <div className="absolute inset-0 animate-marchThump">
+          {/* Fotos de marcha gremial con crossfade y zoom suave continuo (sin sacudida de bombo) */}
+          <div className="absolute inset-0">
             {MARCHA_SLIDES.map((slide, idx) => {
               const isActive = idx === activeIndex;
+              const isZooming = isActive || idx === prevIndex;
+              const zoomAnimation =
+                idx % 2 === 0 ? 'animate-kenBurnsIn' : 'animate-kenBurnsAlt';
+
               return (
                 <img
                   key={slide.src}
                   src={slide.src}
                   alt={slide.alt}
                   draggable={false}
-                  className={`absolute inset-0 h-full w-full object-cover object-center transition-all duration-1000 ease-in-out ${
-                    isActive ? 'opacity-100 scale-[1.03]' : 'opacity-0 scale-100'
-                  }`}
+                  className={`absolute inset-0 h-full w-full object-cover object-center will-change-transform transition-opacity duration-1000 ease-in-out ${
+                    isActive ? 'opacity-100' : 'opacity-0'
+                  } ${isZooming ? zoomAnimation : ''}`}
                 />
               );
             })}
